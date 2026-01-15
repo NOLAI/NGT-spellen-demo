@@ -15,22 +15,22 @@ MODEL_PATH = 'train/sign_language_model.onnx'
 LABEL_PATH = 'train/label_encoder 2.pkl'
 REF_IMAGE_PATH = 'images/ngt_two.png' 
 LOGO_PATH = 'images/Logo_NOLAI_signature_NL.png'
-CONFIDENCE_THRESHOLD = 0.7
-SEQUENCE_LENGTH = 30
-HOLD_FRAMES = 20  # ~0.7 seconds to confirm
+
+CONFIDENCE_THRESHOLD = 0.65
+SEQUENCE_LENGTH = 30  # CHANGED BACK TO 30 (Critical for model shape)
+HOLD_FRAMES = 20      # ~0.7 seconds to confirm
 
 
 # --- WORKER THREAD ---
 class VideoThread(QThread):
-    # Signals to send data back to the GUI
-    change_pixmap_signal = pyqtSignal(np.ndarray) # The video frame
-    update_prediction_signal = pyqtSignal(str, float) # Current letter & confidence
-    update_game_signal = pyqtSignal(int, int) # Current index, Hold progress
+    change_pixmap_signal = pyqtSignal(np.ndarray)
+    update_prediction_signal = pyqtSignal(str, float)
+    update_game_signal = pyqtSignal(int, int)
 
     def __init__(self):
         super().__init__()
         self._run_flag = True
-        self.target_word = "" # The word we are trying to spell
+        self.target_word = ""
         self.is_playing = False
         
         # Game State
@@ -53,14 +53,14 @@ class VideoThread(QThread):
             actions = label_encoder.classes_
             net = cv2.dnn.readNetFromONNX(MODEL_PATH)
         except Exception as e:
-            print(f"CRITICAL ERROR: {e}")
+            print(f"CRITICAL ERROR LOADING MODEL: {e}")
             return
 
         # 2. Setup MediaPipe
         mp_hands = mp.solutions.hands
         mp_drawing = mp.solutions.drawing_utils
         
-        # Use Index 0 for Mac Webcam
+        # Use Index 0 for Mac Webcam (Change to 1 if needed)
         cap = cv2.VideoCapture(0)
 
         with mp_hands.Hands(model_complexity=0, min_detection_confidence=0.5, min_tracking_confidence=0.5) as hands:
@@ -71,13 +71,11 @@ class VideoThread(QThread):
 
                 # Process Frame
                 frame = cv2.flip(frame, 1)
-                
-                # MediaPipe Detection
                 image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 image_rgb.flags.writeable = False
                 results = hands.process(image_rgb)
                 
-                # Draw Landmarks (Baked onto the video feed)
+                # Draw Landmarks
                 if results.multi_hand_landmarks:
                     for hand_landmarks in results.multi_hand_landmarks:
                         mp_drawing.draw_landmarks(
@@ -93,19 +91,29 @@ class VideoThread(QThread):
 
                 current_pred = ""
                 confidence = 0.0
+                top_3_letters = []
 
                 if len(self.sequence) == SEQUENCE_LENGTH:
                     input_data = np.array(self.sequence, dtype=np.float32)
                     input_data = np.expand_dims(input_data, axis=0)
-                    net.setInput(input_data)
-                    prediction = net.forward()
-
-                    idx = np.argmax(prediction[0])
-                    confidence = prediction[0][idx]
                     
-                    # Smoothing
+                    # Run Inference
+                    net.setInput(input_data)
+                    prediction = net.forward()[0] # Get probabilities
+
+                    # 1. Best Prediction
+                    best_idx = np.argmax(prediction)
+                    confidence = prediction[best_idx]
+
+                    # 2. Top 3 Predictions (For Robustness)
+                    # Get indices of top 3
+                    top_3_indices = prediction.argsort()[-3:][::-1]
+                    # Decode to letters (e.g., ['N', 'M', 'S'])
+                    top_3_letters = label_encoder.inverse_transform(top_3_indices)
+
+                    # Smoothing Logic (Using Best Prediction)
                     if confidence > CONFIDENCE_THRESHOLD:
-                        p_letter = label_encoder.inverse_transform([idx])[0]
+                        p_letter = label_encoder.inverse_transform([best_idx])[0]
                         self.predictions_list.append(p_letter)
                     else:
                         if 'null' in actions: self.predictions_list.append('null')
@@ -120,30 +128,46 @@ class VideoThread(QThread):
                 # Emit Prediction Data
                 self.update_prediction_signal.emit(current_pred, confidence)
 
-                # --- SPELLING LOGIC ---
+                # --- SPELLING GAME LOGIC (ROBUST) ---
                 if self.is_playing and self.target_word:
                     # Check if game is done
                     if self.current_letter_index < len(self.target_word):
                         target_char = self.target_word[self.current_letter_index]
                         
-                        # Note: We filter out spaces automatically
+                        # Handle spaces automatically
                         if target_char == ' ':
                             self.current_letter_index += 1
                         
-                        elif current_pred == target_char:
-                            self.frame_hold_counter += 1
                         else:
-                            self.frame_hold_counter = 0 # Reset if you lose the sign
+                            is_match = False
+
+                            # 1. Check: Is het de absolute winnaar? (Smoothed prediction)
+                            if current_pred == target_char:
+                                is_match = True
+                            
+                            # 2. Check: Top-3 "Vergevingsgezindheid" (Forgiveness)
+                            # MAAR: Alleen voor statische letters! 
+                            # Z en J zijn bewegingen, die moeten 'echt' herkend worden (Check 1).
+                            elif target_char not in ['Z', 'J']: 
+                                if target_char in top_3_letters and confidence > 0.4:
+                                    is_match = True
+
+                            # OPTIE B: Als je Z toch in Top-3 wilt, maar strenger:
+                            # elif target_char == 'Z' and target_char in top_3_letters and confidence > 0.8:
+                            #     is_match = True
+
+                            if is_match:
+                                self.frame_hold_counter += 1
+                            else:
+                                self.frame_hold_counter = 0 
                         
-                        # Confirm Letter
+                        # Confirm Letter if held long enough
                         if self.frame_hold_counter >= HOLD_FRAMES:
                             self.current_letter_index += 1
                             self.frame_hold_counter = 0
                     
-                    # Emit Game State (Which letter are we on? How filled is the bar?)
                     self.update_game_signal.emit(self.current_letter_index, self.frame_hold_counter)
 
-                # Send Image to GUI
                 self.change_pixmap_signal.emit(frame)
         
         cap.release()
@@ -152,7 +176,6 @@ class VideoThread(QThread):
         self._run_flag = False
         self.wait()
 
-    # --- Helper Methods (Copied from your previous scripts) ---
     def extract_keypoints(self, results):
         if results.multi_hand_landmarks:
             hand = results.multi_hand_landmarks[0]
@@ -168,7 +191,8 @@ class VideoThread(QThread):
         if max_val == 0: max_val = 1
         return (kp / max_val).flatten()
 
-# --- NEW: INSTRUCTIONS POP-UP WINDOW ---
+
+# --- INSTRUCTIONS POP-UP WINDOW ---
 class InstructionsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -186,7 +210,7 @@ class InstructionsDialog(QDialog):
         title.setStyleSheet("color: #009B90;") 
         layout.addWidget(title)
 
-        # Instructions Text (HTML allows for nice formatting)
+        # Instructions Text
         instructions = QLabel()
         instructions.setText("""
         <div style="font-family: Arial; font-size: 14px; line-height: 150%;">
@@ -218,29 +242,32 @@ class InstructionsDialog(QDialog):
             }
             QPushButton:hover { background-color: #007A70; }
         """)
-        close_btn.clicked.connect(self.accept) # Closes the window
+        close_btn.clicked.connect(self.accept) 
         layout.addWidget(close_btn)
 
         self.setLayout(layout)
 
-# --- FRONTEND ---
+
+# --- MAIN GUI ---
 class SignLanguageApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("NOLAI Gebarentaal Letter Speller")
         self.setStyleSheet("background-color: #ffffff; color: #000000;")
+        # Set full screen size logic if needed, or fixed
+        self.resize(1200, 800)
 
         # Layouts
         main_widget = QWidget()
         self.setCentralWidget(main_widget)
-        main_layout = QHBoxLayout() # Horizontal: Video Left, Controls Right
+        main_layout = QHBoxLayout() 
         main_layout.setContentsMargins(20, 20, 20, 20)
         
-        # --- LEFT COLUMN ---
-        # 1. Video (Top left)
+        # --- LEFT COLUMN (Video, Instr, Logo) ---
         video_container = QWidget()
         video_layout = QVBoxLayout()
         
+        # 1. Video
         self.image_label = QLabel("Camera Feed Laden...")
         self.image_label.setFixedSize(640, 360)
         self.image_label.setStyleSheet("""
@@ -248,7 +275,7 @@ class SignLanguageApp(QMainWindow):
                 border: 4px solid #bfbfbf; 
                 border-radius: 20px; 
                 background-color: #bfbfbf;
-                padding: 4px; /* Keeps image inside the rounded border */
+                padding: 4px;
             }
         """)
 
@@ -269,7 +296,6 @@ class SignLanguageApp(QMainWindow):
                 background-color: #007A70;
             }
         """)
-
         self.instr_btn.clicked.connect(self.open_instructions)
 
         # 3. Logo 
@@ -281,23 +307,18 @@ class SignLanguageApp(QMainWindow):
         if not logo_pixmap.isNull():
             self.logo_label.setPixmap(logo_pixmap)
         else:
-             # Fallback if no logo file found
-            self.logo_label.setText("NOLAI")
-            self.logo_label.setStyleSheet("font-weight: bold; font-size: 20px; color: #007bff; border: 1px dashed grey;")
+            self.logo_label.setText("NOLAI Logo")
+            self.logo_label.setStyleSheet("color: #009B90; font-weight: bold;")
         
-        # --- LAYOUT LOGIC FOR LEFT SIDE ---
-        video_layout.addWidget(self.image_label)       # Top: Video
-        video_layout.addStretch()                      # Spacer
-        video_layout.addWidget(self.instr_btn, alignment=Qt.AlignmentFlag.AlignLeft) # Middle: Button
-        video_layout.addStretch()                      # Spacer         
-        video_layout.addWidget(self.logo_label)        # Bottom: Logo
-        
+        # Assemble Left Layout
+        video_layout.addWidget(self.image_label)       
+        video_layout.addStretch()                      
+        video_layout.addWidget(self.instr_btn, alignment=Qt.AlignmentFlag.AlignLeft) 
+        video_layout.addStretch()                      
+        video_layout.addWidget(self.logo_label)        
         video_container.setLayout(video_layout)
 
-        
-    # ----------------------
-
-        # --- RIGHT COLUMN (Controls & Game) ---
+        # --- RIGHT COLUMN (Game Controls) ---
         controls_container = QWidget()
         controls_container.setFixedWidth(500)
         controls_layout = QVBoxLayout()
@@ -315,29 +336,34 @@ class SignLanguageApp(QMainWindow):
                 padding: 4px;
             }
         """)
-
-        # Load image 
+        # Load Ref Image
         pixmap = QPixmap(REF_IMAGE_PATH)
         if not pixmap.isNull():
             self.ref_label.setPixmap(pixmap)
         else:
-            self.ref_label.setText("Image not found.\nPlace 'ngt_alfabet_gc.png'\nin folder.")
-            self.ref_label.setStyleSheet("background-color: #444; padding: 10px;")
+            self.ref_label.setText("Image not found.\nPlace 'ngt_two.png'")
+            self.ref_label.setStyleSheet("background-color: #ccc; padding: 10px;")
 
-
-        # 2. Detected Label 
+        # 2. Detected Label Box
         self.detected_frame = QFrame()
         self.detected_frame.setStyleSheet("""
             QFrame { background-color: #f0f0f0; border-radius: 8px; border: 1px solid #ddd; }
         """)
         det_layout = QVBoxLayout()
+        
+        self.pred_label = QLabel("Detecteer: ...")
+        self.pred_label.setFont(QFont("Arial", 16))
+        self.pred_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.pred_label.setStyleSheet("border: none; color: #333;")
+        det_layout.addWidget(self.pred_label)
+        self.detected_frame.setLayout(det_layout)
 
-        # 3. Game Status 
-        self.game_status_label = QLabel("Ready")
+        # 3. Game Status (The Word)
+        self.game_status_label = QLabel("Klaar om te starten")
         self.game_status_label.setFont(QFont("Courier New", 24, QFont.Weight.Bold))
         self.game_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.game_status_label.setWordWrap(True)
-        self.game_status_label.setStyleSheet("color: #00ff00; margin-top: 20px;")
+        self.game_status_label.setStyleSheet("color: #009B90; margin-top: 20px;")
 
         # 4. Progress Bar 
         self.hold_bar = QProgressBar()
@@ -347,7 +373,7 @@ class SignLanguageApp(QMainWindow):
             QProgressBar { border: 2px solid grey; border-radius: 5px; text-align: center; }
             QProgressBar::chunk { background-color: #00ff00; width: 20px; }
         """)
-        self.hold_bar.hide()
+        self.hold_bar.hide() # Hidden initially
 
         # 5. Input Field
         self.input_field = QLineEdit()
@@ -363,25 +389,17 @@ class SignLanguageApp(QMainWindow):
             QPushButton:hover { background-color: #007A70; }
         """)
         self.start_btn.clicked.connect(self.start_game)
-        
-        self.pred_label = QLabel("Detected: ...")
-        self.pred_label.setFont(QFont("Arial", 16))
-        self.pred_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.pred_label.setStyleSheet("border: none; color: #333;")
-        
-        det_layout.addWidget(self.pred_label)
-        self.detected_frame.setLayout(det_layout)
 
-        # Add widgets to Right Layout
-        controls_layout.addWidget(self.ref_label) #ref image
+        # Assemble Right Layout
+        controls_layout.addWidget(self.ref_label)
         controls_layout.addSpacing(15)
-        controls_layout.addWidget(self.detected_frame) #detect box
-        controls_layout.addWidget(self.game_status_label) #game status
-        controls_layout.addWidget(self.hold_bar) #progress bar (not showing when starting up application)
+        controls_layout.addWidget(self.detected_frame)
+        controls_layout.addWidget(self.game_status_label)
+        controls_layout.addWidget(self.hold_bar)
         controls_layout.addSpacing(20) 
         controls_layout.addStretch()
-        controls_layout.addWidget(self.input_field) #input
-        controls_layout.addWidget(self.start_btn) #start button
+        controls_layout.addWidget(self.input_field)
+        controls_layout.addWidget(self.start_btn)
         controls_layout.addSpacing(10)
         controls_layout.addStretch()
 
@@ -409,27 +427,24 @@ class SignLanguageApp(QMainWindow):
             self.thread.set_target_word(text)
             self.input_field.clear()
             self.input_field.setPlaceholderText(f"Spelling: {text.upper()}")
-            self.hold_bar.show() #shows when application started
+            self.hold_bar.show()
 
     def open_instructions(self):
-        # Creates and shows the new dialog window
         dialog = InstructionsDialog(self)
         dialog.exec()
 
     @pyqtSlot(np.ndarray)
     def update_image(self, cv_img):
-        """Updates the image_label with a new opencv image"""
         rgb_image = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb_image.shape
         bytes_per_line = ch * w
         convert_to_Qt_format = QImage(rgb_image.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
-        p = convert_to_Qt_format.scaled(640, 480, Qt.AspectRatioMode.KeepAspectRatio)
+        p = convert_to_Qt_format.scaled(640, 360, Qt.AspectRatioMode.KeepAspectRatio)
         self.image_label.setPixmap(QPixmap.fromImage(p))
 
     @pyqtSlot(str, float)
     def update_prediction_text(self, letter, conf):
         self.pred_label.setText(f"Detecteer: {letter} ({int(conf*100)}%)")
-        
 
     @pyqtSlot(int, int)
     def update_game_state(self, index, hold_count):
@@ -442,20 +457,21 @@ class SignLanguageApp(QMainWindow):
             self.hold_bar.setValue(HOLD_FRAMES)
             return
 
-        # HTML Formatting for coloring letters
-        # Completed letters = Green, Current = Yellow, Future = Grey
+        # HTML Formatting
         formatted_text = ""
         for i, char in enumerate(target):
             if i < index:
+                # Completed letters (Green)
                 formatted_text += f"<span style='color: #00ff00;'>{char} </span>"
             elif i == index:
+                # Current letter (Orange + Underline)
                 formatted_text += f"<span style='color: #ffa500; text-decoration: underline;'>{char} </span>"
             else:
+                # Future letters (Grey)
                 formatted_text += f"<span style='color: #888;'>{char} </span>"
         
         self.game_status_label.setText(formatted_text)
         self.hold_bar.setValue(hold_count)
-
 
 
 if __name__ == "__main__":
