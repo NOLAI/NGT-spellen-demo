@@ -1,4 +1,4 @@
-NGT gebarentaal letter speller
+# NGT gebarentaal letter speller
 
 A hand gesture letter speller application so kids can learn how to spell their name using the dutch gesture language alphabet.
 
@@ -40,7 +40,12 @@ Important note: some letters have a slightly different orientation. This is due 
 ## Important notes
 
 ## Future usage
--add possible usage things for the techteam  
+-Mediapipe very good package for keypoint extraction of the hand, additionally mediapipe is very useful for both poses and facial keypoints recognition (however out of the scope of this project)
+-Possible further usecases might be in the realm of gesture languages in general, mediapipe allows for great recognition of hand keypoints, so if there in the future might be a co-implementation project regarding NGT or something, this prototype might be a great starting point to further investigate usage for more broad gestures (e.g. actual words)
+
+
+
+
 
 
 
